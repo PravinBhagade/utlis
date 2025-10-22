@@ -1,20 +1,42 @@
 #!/usr/bin/python
 # Enhanced Cluster Comparison Tool - Supports Ambari and CDP
 # Based on original cluster_compare.py with CDP integration
+# Compatible with Python 2.7 and 3.6+
 
 import sys
 import json
-import requests
-import getpass
 import time
 import difflib
 import random
 import collections
 import warnings
-from requests.packages.urllib3.exceptions import InsecureRequestWarning
 
-# Disable SSL warnings
-warnings.simplefilter('ignore', InsecureRequestWarning)
+# Python 2/3 compatibility
+try:
+    # Python 2
+    import cStringIO as StringIO
+    from urllib2 import HTTPError, URLError
+    import urllib2
+    PYTHON_VERSION = 2
+except ImportError:
+    # Python 3
+    from io import StringIO
+    from urllib.error import HTTPError, URLError
+    import urllib.request as urllib2
+    PYTHON_VERSION = 3
+
+# Try to import requests, fall back to urllib2 if not available
+try:
+    import requests
+    HAS_REQUESTS = True
+    from requests.packages.urllib3.exceptions import InsecureRequestWarning
+    # Disable SSL warnings
+    warnings.simplefilter('ignore', InsecureRequestWarning)
+except ImportError:
+    HAS_REQUESTS = False
+    print("Warning: 'requests' package not found. Using urllib2 fallback.", file=sys.stderr)
+
+import getpass
 
 class ClusterType:
     AMBARI = "ambari"
@@ -27,9 +49,18 @@ class ClusterDetector:
     def detect_cluster_type(host, port, scheme, username, password):
         """Detect cluster type by trying different API endpoints"""
         
+        if HAS_REQUESTS:
+            return ClusterDetector._detect_with_requests(host, port, scheme, username, password)
+        else:
+            return ClusterDetector._detect_with_urllib2(host, port, scheme, username, password)
+    
+    @staticmethod
+    def _detect_with_requests(host, port, scheme, username, password):
+        """Detect cluster type using requests library"""
         # Try Ambari first
         try:
-            ambari_url = f"{scheme}://{host}:{port}/api/v1/clusters"
+            ambari_url = "{scheme}://{host}:{port}/api/v1/clusters".format(
+                scheme=scheme, host=host, port=port)
             response = requests.get(ambari_url, auth=(username, password), 
                                  verify=False, timeout=10)
             if response.status_code == 200:
@@ -39,7 +70,8 @@ class ClusterDetector:
         
         # Try CDP Management Console
         try:
-            cdp_url = f"{scheme}://{host}:{port}/api/v1/environments"
+            cdp_url = "{scheme}://{host}:{port}/api/v1/environments".format(
+                scheme=scheme, host=host, port=port)
             response = requests.get(cdp_url, auth=(username, password), 
                                  verify=False, timeout=10)
             if response.status_code == 200:
@@ -50,13 +82,52 @@ class ClusterDetector:
         # Try CDP with different port (9443 is common for CDP)
         if port == "8080":
             try:
-                cdp_url = f"{scheme}://{host}:9443/api/v1/environments"
+                cdp_url = "{scheme}://{host}:9443/api/v1/environments".format(
+                    scheme=scheme, host=host)
                 response = requests.get(cdp_url, auth=(username, password), 
                                      verify=False, timeout=10)
                 if response.status_code == 200:
                     return ClusterType.CDP
             except:
                 pass
+        
+        raise Exception("Could not determine cluster type. Please specify manually.")
+    
+    @staticmethod
+    def _detect_with_urllib2(host, port, scheme, username, password):
+        """Detect cluster type using urllib2 (Python 2/3 compatible)"""
+        import base64
+        
+        # Create basic auth header
+        auth_string = "{username}:{password}".format(username=username, password=password)
+        if PYTHON_VERSION == 2:
+            auth_header = base64.b64encode(auth_string)
+        else:
+            auth_header = base64.b64encode(auth_string.encode()).decode()
+        
+        headers = {'Authorization': 'Basic ' + auth_header}
+        
+        # Try Ambari first
+        try:
+            ambari_url = "{scheme}://{host}:{port}/api/v1/clusters".format(
+                scheme=scheme, host=host, port=port)
+            req = urllib2.Request(ambari_url, headers=headers)
+            response = urllib2.urlopen(req, timeout=10)
+            if response.getcode() == 200:
+                return ClusterType.AMBARI
+        except:
+            pass
+        
+        # Try CDP Management Console
+        try:
+            cdp_url = "{scheme}://{host}:{port}/api/v1/environments".format(
+                scheme=scheme, host=host, port=port)
+            req = urllib2.Request(cdp_url, headers=headers)
+            response = urllib2.urlopen(req, timeout=10)
+            if response.getcode() == 200:
+                return ClusterType.CDP
+        except:
+            pass
         
         raise Exception("Could not determine cluster type. Please specify manually.")
 
@@ -122,48 +193,84 @@ class AmbariClusterManager:
         self.username = username
         self.password = password
         self.scheme = scheme
-        self.base_url = f"{scheme}://{host}:{port}/api/v1"
+        self.base_url = "{scheme}://{host}:{port}/api/v1".format(
+            scheme=scheme, host=host, port=port)
     
+    def _make_request(self, url):
+        """Make HTTP request with authentication"""
+        if HAS_REQUESTS:
+            try:
+                response = requests.get(url, auth=(self.username, self.password), 
+                                     verify=False, timeout=30)
+                if response.status_code == 200:
+                    return response.text
+            except:
+                pass
+        else:
+            try:
+                import base64
+                auth_string = "{username}:{password}".format(username=self.username, password=self.password)
+                if PYTHON_VERSION == 2:
+                    auth_header = base64.b64encode(auth_string)
+                else:
+                    auth_header = base64.b64encode(auth_string.encode()).decode()
+                
+                headers = {'Authorization': 'Basic ' + auth_header}
+                req = urllib2.Request(url, headers=headers)
+                response = urllib2.urlopen(req, timeout=30)
+                if response.getcode() == 200:
+                    if PYTHON_VERSION == 2:
+                        return response.read()
+                    else:
+                        return response.read().decode('utf-8')
+            except:
+                pass
+        return None
+
     def get_cluster_name(self):
         """Get the first available cluster name"""
-        url = f"{self.base_url}/clusters/"
-        response = requests.get(url, auth=(self.username, self.password), verify=False)
-        if response.status_code == 200:
-            data = response.json()
+        url = "{base_url}/clusters/".format(base_url=self.base_url)
+        response = self._make_request(url)
+        if response:
+            data = json.loads(response)
             return data['items'][0]['Clusters']['cluster_name']
         raise Exception("Could not retrieve cluster name from Ambari")
     
     def get_services(self, cluster_name):
         """Get installed services and their versions"""
         services = []
-        url = f"{self.base_url}/clusters/{cluster_name}/services"
-        response = requests.get(url, auth=(self.username, self.password), verify=False)
+        url = "{base_url}/clusters/{cluster_name}/services".format(
+            base_url=self.base_url, cluster_name=cluster_name)
+        response = self._make_request(url)
         
-        if response.status_code == 200:
-            data = response.json()
+        if response:
+            data = json.loads(response)
             for item in data['items']:
                 services.append(item['ServiceInfo']['service_name'])
         
         # Get service versions
         service_versions = {}
-        url = f"{self.base_url}/clusters/{cluster_name}"
-        response = requests.get(url, auth=(self.username, self.password), verify=False)
+        url = "{base_url}/clusters/{cluster_name}".format(
+            base_url=self.base_url, cluster_name=cluster_name)
+        response = self._make_request(url)
         
-        if response.status_code == 200:
-            data = response.json()
+        if response:
+            data = json.loads(response)
             desired_versions = data['Clusters']['desired_service_config_versions']
             
             for service in services:
                 try:
                     stack_info = desired_versions[service][0]['stack_id']
                     stack, stack_version = str(stack_info).split('-', 2)
-                    service_url = f"{self.base_url}/stacks/{stack}/versions/{stack_version}/services/{service}"
-                    version_response = requests.get(service_url, auth=(self.username, self.password), verify=False)
+                    service_url = "{base_url}/stacks/{stack}/versions/{stack_version}/services/{service}".format(
+                        base_url=self.base_url, stack=stack, stack_version=stack_version, service=service)
+                    version_response = self._make_request(service_url)
                     
-                    if version_response.status_code == 200:
-                        version_data = version_response.json()
+                    if version_response:
+                        version_data = json.loads(version_response)
                         version = version_data['StackServices']['service_version']
-                        service_versions[service] = f"{stack}-{stack_version} (V {version})"
+                        service_versions[service] = "{stack}-{stack_version} (V {version})".format(
+                            stack=stack, stack_version=stack_version, version=version)
                     else:
                         service_versions[service] = 'Unknown'
                 except:
@@ -176,13 +283,14 @@ class AmbariClusterManager:
         config_data = {}
         
         for service in services:
-            url = f"{self.base_url}/clusters/{cluster_name}/configurations/service_config_versions"
-            url += f"?service_name.in({service})&is_current=true"
+            url = "{base_url}/clusters/{cluster_name}/configurations/service_config_versions".format(
+                base_url=self.base_url, cluster_name=cluster_name)
+            url += "?service_name.in({service})&is_current=true".format(service=service)
             
-            response = requests.get(url, auth=(self.username, self.password), verify=False)
+            response = self._make_request(url)
             
-            if response.status_code == 200:
-                data = response.json()
+            if response:
+                data = json.loads(response)
                 service_configs = {}
                 
                 for item in data['items']:
@@ -207,28 +315,56 @@ class CDPClusterManager:
         self.username = username
         self.password = password
         self.scheme = scheme
-        self.base_url = f"{scheme}://{host}:{port}/api/v1"
+        self.base_url = "{scheme}://{host}:{port}/api/v1".format(
+            scheme=scheme, host=host, port=port)
+    
+    def _make_request(self, url):
+        """Make HTTP request with authentication"""
+        if HAS_REQUESTS:
+            try:
+                response = requests.get(url, auth=(self.username, self.password), 
+                                     verify=False, timeout=30)
+                if response.status_code == 200:
+                    return response.text
+            except:
+                pass
+        else:
+            try:
+                import base64
+                auth_string = "{username}:{password}".format(username=self.username, password=self.password)
+                if PYTHON_VERSION == 2:
+                    auth_header = base64.b64encode(auth_string)
+                else:
+                    auth_header = base64.b64encode(auth_string.encode()).decode()
+                
+                headers = {'Authorization': 'Basic ' + auth_header}
+                req = urllib2.Request(url, headers=headers)
+                response = urllib2.urlopen(req, timeout=30)
+                if response.getcode() == 200:
+                    if PYTHON_VERSION == 2:
+                        return response.read()
+                    else:
+                        return response.read().decode('utf-8')
+            except:
+                pass
+        return None
     
     def get_cluster_name(self):
         """Get the first available cluster name from CDP"""
         # Try different CDP API endpoints
         endpoints = [
-            f"{self.base_url}/environments",
-            f"{self.base_url}/datahub",
-            f"{self.base_url}/clusters"
+            "{base_url}/environments".format(base_url=self.base_url),
+            "{base_url}/datahub".format(base_url=self.base_url),
+            "{base_url}/clusters".format(base_url=self.base_url)
         ]
         
         for endpoint in endpoints:
-            try:
-                response = requests.get(endpoint, auth=(self.username, self.password), 
-                                     verify=False, timeout=10)
-                if response.status_code == 200:
-                    data = response.json()
-                    if 'items' in data and data['items']:
-                        # Return the first cluster/environment name
-                        return data['items'][0].get('name', data['items'][0].get('clusterName', 'Unknown'))
-            except:
-                continue
+            response = self._make_request(endpoint)
+            if response:
+                data = json.loads(response)
+                if 'items' in data and data['items']:
+                    # Return the first cluster/environment name
+                    return data['items'][0].get('name', data['items'][0].get('clusterName', 'Unknown'))
         
         raise Exception("Could not retrieve cluster name from CDP")
     
@@ -242,27 +378,26 @@ class CDPClusterManager:
         
         # Try to get services from different CDP endpoints
         endpoints = [
-            f"{self.base_url}/environments/{cluster_name}/services",
-            f"{self.base_url}/datahub/{cluster_name}/services",
-            f"{self.base_url}/clusters/{cluster_name}/services"
+            "{base_url}/environments/{cluster_name}/services".format(
+                base_url=self.base_url, cluster_name=cluster_name),
+            "{base_url}/datahub/{cluster_name}/services".format(
+                base_url=self.base_url, cluster_name=cluster_name),
+            "{base_url}/clusters/{cluster_name}/services".format(
+                base_url=self.base_url, cluster_name=cluster_name)
         ]
         
         for endpoint in endpoints:
-            try:
-                response = requests.get(endpoint, auth=(self.username, self.password), 
-                                     verify=False, timeout=10)
-                if response.status_code == 200:
-                    data = response.json()
-                    if 'items' in data:
-                        for item in data['items']:
-                            service_name = item.get('name', item.get('serviceName', 'Unknown'))
-                            services.append(service_name)
-                            # Try to get version information
-                            version = item.get('version', item.get('serviceVersion', 'Unknown'))
-                            service_versions[service_name] = version
+            response = self._make_request(endpoint)
+            if response:
+                data = json.loads(response)
+                if 'items' in data:
+                    for item in data['items']:
+                        service_name = item.get('name', item.get('serviceName', 'Unknown'))
+                        services.append(service_name)
+                        # Try to get version information
+                        version = item.get('version', item.get('serviceVersion', 'Unknown'))
+                        service_versions[service_name] = version
                     break
-            except:
-                continue
         
         # If no services found via API, return common CDP services
         if not services:
@@ -286,29 +421,28 @@ class CDPClusterManager:
         for service in services:
             # Try different CDP configuration endpoints
             endpoints = [
-                f"{self.base_url}/environments/{cluster_name}/services/{service}/configurations",
-                f"{self.base_url}/datahub/{cluster_name}/services/{service}/configurations",
-                f"{self.base_url}/clusters/{cluster_name}/services/{service}/configurations"
+                "{base_url}/environments/{cluster_name}/services/{service}/configurations".format(
+                    base_url=self.base_url, cluster_name=cluster_name, service=service),
+                "{base_url}/datahub/{cluster_name}/services/{service}/configurations".format(
+                    base_url=self.base_url, cluster_name=cluster_name, service=service),
+                "{base_url}/clusters/{cluster_name}/services/{service}/configurations".format(
+                    base_url=self.base_url, cluster_name=cluster_name, service=service)
             ]
             
             service_configs = {'Default': {}}
             
             for endpoint in endpoints:
-                try:
-                    response = requests.get(endpoint, auth=(self.username, self.password), 
-                                         verify=False, timeout=10)
-                    if response.status_code == 200:
-                        data = response.json()
-                        # Process CDP configuration data
-                        # This would need to be adapted based on actual CDP response structure
-                        if 'items' in data:
-                            for item in data['items']:
-                                config_type = item.get('type', 'default')
-                                properties = item.get('properties', {})
-                                service_configs['Default'][config_type] = properties
-                        break
-                except:
-                    continue
+                response = self._make_request(endpoint)
+                if response:
+                    data = json.loads(response)
+                    # Process CDP configuration data
+                    # This would need to be adapted based on actual CDP response structure
+                    if 'items' in data:
+                        for item in data['items']:
+                            config_type = item.get('type', 'default')
+                            properties = item.get('properties', {})
+                            service_configs['Default'][config_type] = properties
+                    break
             
             config_data[service] = service_configs
         
@@ -384,7 +518,9 @@ class EnhancedClusterComparator:
         # This would integrate with the existing HTML generation logic
         # from the original script, adapted for cross-platform comparison
         
-        report = f"""
+        current_time = time.strftime('%Y-%m-%d %H:%M:%S')
+        
+        report = """
         <!DOCTYPE html>
         <html>
         <head>
@@ -402,7 +538,7 @@ class EnhancedClusterComparator:
         <body>
             <h1>Cluster Comparison Report</h1>
             <h2>{cluster_a_name} vs {cluster_b_name}</h2>
-            <p>Generated on: {time.strftime('%Y-%m-%d %H:%M:%S')}</p>
+            <p>Generated on: {current_time}</p>
             
             <h3>Services Comparison</h3>
             <table>
@@ -411,7 +547,11 @@ class EnhancedClusterComparator:
                     <th>{cluster_a_name}</th>
                     <th>{cluster_b_name}</th>
                 </tr>
-        """
+        """.format(
+            cluster_a_name=cluster_a_name,
+            cluster_b_name=cluster_b_name,
+            current_time=current_time
+        )
         
         all_services = set(services_a.keys()) | set(services_b.keys())
         for service in sorted(all_services):
@@ -428,13 +568,20 @@ class EnhancedClusterComparator:
             else:
                 row_class = "missing"
             
-            report += f"""
+            report += """
                 <tr class="{row_class}">
                     <td>{service}</td>
                     <td>{status_a} - {version_a}</td>
                     <td>{status_b} - {version_b}</td>
                 </tr>
-            """
+            """.format(
+                row_class=row_class,
+                service=service,
+                status_a=status_a,
+                version_a=version_a,
+                status_b=status_b,
+                version_b=version_b
+            )
         
         report += """
             </table>
@@ -460,8 +607,8 @@ def main():
     scheme1 = sys.argv[7] if len(sys.argv) > 7 else "http"
     scheme2 = sys.argv[8] if len(sys.argv) > 8 else "http"
     
-    password1 = getpass.getpass(f"Password for {username1}@{host1}: ")
-    password2 = getpass.getpass(f"Password for {username2}@{host2}: ")
+    password1 = getpass.getpass("Password for {username}@{host}: ".format(username=username1, host=host1))
+    password2 = getpass.getpass("Password for {username}@{host}: ".format(username=username2, host=host2))
     
     try:
         comparator = EnhancedClusterComparator()
@@ -478,14 +625,14 @@ def main():
         report = comparator.compare_clusters("cluster_a", "cluster_b")
         
         # Save report
-        output_file = f"cluster_comparison_{host1}_{host2}.html"
+        output_file = "cluster_comparison_{host1}_{host2}.html".format(host1=host1, host2=host2)
         with open(output_file, 'w') as f:
             f.write(report)
         
-        print(f"Comparison completed! Report saved to: {output_file}")
+        print("Comparison completed! Report saved to: {output_file}".format(output_file=output_file))
         
     except Exception as e:
-        print(f"Error: {e}")
+        print("Error: {error}".format(error=e))
         sys.exit(1)
 
 if __name__ == "__main__":
